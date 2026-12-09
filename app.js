@@ -51,7 +51,7 @@ function save() {
   try { localStorage.setItem(KEY, JSON.stringify(S)); }
   catch (e) { if (!warnedSave) { warnedSave = true; toast('⚠ مش قادر يحفظ على الجهاز - خد نسخة احتياطية'); } }
 }
-const ui = { tab: 'dash', cat: 'all', status: 'all', q: '', logs: new Set() };
+const ui = { tab: 'dash', cat: 'all', status: 'all', q: '', logs: new Set(), lf: 'all' };
 
 function mutate(fn, msg) {
   const snap = clone(S);
@@ -122,7 +122,7 @@ function confirmBox(title, msg, ok = 'تأكيد', danger = true) {
 }
 
 /* ---------- العرض ---------- */
-const TITLES = { dash: 'لوحة المتابعة', dist: 'التوزيع', bar: 'البركة', set: 'الإعدادات' };
+const TITLES = { dash: 'لوحة المتابعة', dist: 'التوزيع', bar: 'البركة', log: 'سجل التسليم', set: 'الإعدادات' };
 function setTab(t) {
   ui.tab = t; view.dataset.built = ''; window.scrollTo(0, 0); render();
 }
@@ -131,7 +131,7 @@ function render() {
   document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === ui.tab));
   $('#fab').hidden = !(ui.tab === 'dist' || ui.tab === 'bar');
   $('#gbar').style.width = P(stats().all) + '%';
-  ({ dash: renderDash, dist: renderDist, bar: renderBar, set: renderSet })[ui.tab]();
+  ({ dash: renderDash, dist: renderDist, bar: renderBar, log: renderLog, set: renderSet })[ui.tab]();
 }
 function put(html) { view.innerHTML = html; view.dataset.built = ui.tab; }
 
@@ -254,6 +254,30 @@ function renderBar() {
     <div class="lbl">إجمالي البركة</div><div class="big">${f(st.tk)} <small>كجم</small></div>
     <div class="trio"><div class="stat"><span>✅ اتسلّم</span><b>${f(st.dk)} كجم</b><small>${P(st)}%</small></div><div class="stat"><span>⏳ المتبقي</span><b>${f(R(st))} كجم</b><small>${S.baraka.length} بند</small></div></div></section>
     ${S.baraka.length ? S.baraka.map(b => barCard(b, dups)).join('') : '<div class="empty"><b>مفيش بنود في البركة</b>اضغط «إضافة» عشان تضيف بند</div>'}`);
+}
+
+/* --- سجل التسليم (مُستنتج من البيانات نفسها، فمستحيل يختلف عنها) --- */
+function logEntries() {
+  const cn = id => S.cats.find(c => c.id === id)?.name || '';
+  const L = [];
+  S.items.forEach(i => { if (i.done) L.push({ k: 'item', id: i.id, at: i.doneAt || 0, name: i.name, where: cn(i.cat), h: hue(i.cat), amt: `${i.count} حصة · ${f(i.count * i.unit)} كجم` }); });
+  S.baraka.forEach(b => b.batches.forEach(x => L.push({ k: 'bar', id: b.id, bid: x.id, at: x.at, name: b.name, where: 'البركة', h: 45, amt: `+${f(x.kg)} كجم` })));
+  return L.sort((a, b) => b.at - a.at);
+}
+function renderLog() {
+  const all = logEntries(), list = all.filter(e => ui.lf === 'all' || e.k === ui.lf);
+  const tabs = [['all', `الكل (${all.length})`], ['item', 'الأسماء'], ['bar', 'البركة']];
+  let html = `<div class="lfilter">${tabs.map(([k, l]) => `<button class="${ui.lf === k ? 'on' : ''}" data-act="lfilter" data-id="${k}">${l}</button>`).join('')}</div>`;
+  if (!list.length) { put(html + '<div class="empty"><b>السجل فاضي</b>أي تسليم هيظهر هنا بالوقت، وتقدر تتراجع عنه</div>'); return; }
+  let day = '';
+  const today = new Date().toDateString(), yest = new Date(Date.now() - 864e5).toDateString();
+  for (const e of list) {
+    const d = new Date(e.at), ds = d.toDateString();
+    if (ds !== day) { day = ds; html += `<div class="lday">${ds === today ? 'النهارده' : ds === yest ? 'امبارح' : `${d.getDate()}/${d.getMonth() + 1}/${d.getFullYear()}`}</div>`; }
+    html += `<div class="lrow"><span class="tm">${fmtTime(e.at)}</span><div class="bd"><b>${esc(e.name)}</b><small><span class="tag" style="--h:${e.h}">${esc(e.where)}</span><span class="amt">${e.amt}</span></small></div>
+      <button class="un" data-act="logundo" data-kind="${e.k}" data-id="${e.id}" ${e.bid ? `data-bid="${e.bid}"` : ''}>تراجع</button></div>`;
+  }
+  put(html);
 }
 
 /* --- الإعدادات --- */
@@ -461,6 +485,13 @@ document.addEventListener('click', async e => {
       const n = S.items.filter(i => i.cat === id).length;
       if (await confirmBox(`حذف «${c.name}»؟`, n ? `هيتم حذف ${n} اسم موجودين فيها كمان. تقدر تتراجع بعدها.` : 'الفئة فاضية.', 'حذف')) { closeSheet(); if (ui.cat === id) ui.cat = 'all';
         mutate(() => { S.cats = S.cats.filter(x => x.id !== id); S.items = S.items.filter(i => i.cat !== id); }, `اتحذفت «${c.name}»`); } break; }
+    case 'lfilter': ui.lf = id; renderLog(); break;
+    case 'logundo': {
+      if (t.dataset.kind === 'item') { const it = S.items.find(i => i.id === id); if (it && it.done) { buzz(15); mutate(() => { it.done = false; it.doneAt = null; }, `اتلغى تسليم «${it.name}»`); } }
+      else { const b = S.baraka.find(x => x.id === id), x = b?.batches.find(y => y.id === t.dataset.bid);
+        if (x) { buzz(15); mutate(() => { b.batches = b.batches.filter(y => y.id !== x.id); }, `اتلغت دفعة ${f(x.kg)} كجم — ${b.name}`); } }
+      break;
+    }
     case 'export': exportData(); break;
     case 'import': $('#file').click(); break;
     case 'reset':
