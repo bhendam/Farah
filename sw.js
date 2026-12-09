@@ -1,10 +1,10 @@
 /* Service Worker - Offline First (stale-while-revalidate) */
-const CACHE = 'farah-v3'; // غيّر الرقم عند كل تحديث للتطبيق
+const CACHE = 'farah-v4'; // غيّر الرقم عند كل تحديث للتطبيق
 const ASSETS = ['./', './index.html', './style.css', './app.js', './data.js', './manifest.json',
   './icon.svg', './icon-192.png', './icon-512.png', './icon-maskable-512.png'];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));

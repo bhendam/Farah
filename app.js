@@ -25,18 +25,20 @@ function fresh() { const s = clone(window.SEED); s.settings = { wake: false }; r
 
 function sanitize(d) {
   if (!d || typeof d !== 'object') return null;
+  const seen = new Set();
+  const sid = v => { let s = String(v ?? '').replace(/[^\w-]/g, '').slice(0, 40); if (!s || seen.has(s)) s = uid(); seen.add(s); return s; };
   if (d.data && typeof d.data === 'object' && !d.cats) d = d.data;
   if (!Array.isArray(d.cats) || !Array.isArray(d.items) || !Array.isArray(d.baraka)) return null;
-  const cats = d.cats.filter(c => c && c.id && String(c.name || '').trim()).map(c => ({ id: String(c.id), name: String(c.name).trim() }));
-  const ids = new Set(cats.map(c => c.id));
-  const items = d.items.filter(i => i && String(i.name || '').trim() && ids.has(String(i.cat))).map(i => ({
-    id: String(i.id || uid()), cat: String(i.cat), name: String(i.name).trim(),
+  const cmap = new Map();
+  const cats = d.cats.filter(c => c && c.id != null && String(c.name || '').trim()).map(c => { const id = sid(c.id); cmap.set(String(c.id), id); return { id, name: String(c.name).trim() }; });
+  const items = d.items.filter(i => i && String(i.name || '').trim() && cmap.has(String(i.cat))).map(i => ({
+    id: sid(i.id), cat: cmap.get(String(i.cat)), name: String(i.name).trim(),
     count: Math.min(999, Math.max(1, parseInt(i.count) || 1)), unit: +i.unit === 1.5 ? 1.5 : 1,
     done: !!i.done, doneAt: i.done ? (+i.doneAt || Date.now()) : null, note: String(i.note || '')
   }));
   const baraka = d.baraka.filter(b => b && String(b.name || '').trim()).map(b => ({
-    id: String(b.id || uid()), name: String(b.name).trim(), total: Math.max(0, +b.total || 0), note: String(b.note || ''),
-    batches: (Array.isArray(b.batches) ? b.batches : []).filter(x => x && +x.kg > 0).map(x => ({ id: String(x.id || uid()), kg: +x.kg, at: +x.at || Date.now() }))
+    id: sid(b.id), name: String(b.name).trim(), total: Math.max(0, +b.total || 0), note: String(b.note || ''),
+    batches: (Array.isArray(b.batches) ? b.batches : []).filter(x => x && +x.kg > 0).map(x => ({ id: sid(x.id), kg: +x.kg, at: +x.at || Date.now() }))
   }));
   const st = d.settings && typeof d.settings === 'object' ? d.settings : {};
   return { cats, items, baraka, settings: { wake: !!st.wake } };
@@ -60,7 +62,8 @@ function mutate(fn, msg) {
 }
 
 /* ---------- الحسابات ---------- */
-const bDone = b => b.batches.reduce((s, x) => s + x.kg, 0);
+const r3 = n => Math.round(n * 1000) / 1000;
+const bDone = b => r3(b.batches.reduce((s, x) => s + x.kg, 0));
 const z = () => ({ tk: 0, dk: 0, tp: 0, dp: 0 });
 const add = (a, tk, dk, tp, dp) => { a.tk += tk; a.dk += dk; a.tp += tp; a.dp += dp; };
 const P = a => a.tk > 0 ? Math.min(100, Math.round(a.dk / a.tk * 100)) : 0;
@@ -174,7 +177,8 @@ function renderDash() {
 }
 
 /* --- التوزيع --- */
-function scopeItems() { return ui.cat === 'all' ? S.items : S.items.filter(i => i.cat === ui.cat); }
+function scopeItems() {
+  if (ui.cat !== 'all' && !S.cats.some(c => c.id === ui.cat)) ui.cat = 'all'; return ui.cat === 'all' ? S.items : S.items.filter(i => i.cat === ui.cat); }
 function renderDist() {
   if (view.dataset.built !== 'dist') {
     view.innerHTML = `<div class="toolbar">
@@ -183,6 +187,7 @@ function renderDist() {
       <div class="chips" id="chips"></div><div class="seg" id="seg"></div></div><div id="strip" class="strip"></div><div id="list"></div>`;
     view.dataset.built = 'dist';
   }
+  scopeItems();
   const pend = id => S.items.filter(i => !i.done && (id === 'all' || i.cat === id)).length;
   $('#chips').innerHTML = [{ id: 'all', name: 'الكل' }, ...S.cats].map(c => {
     const n = pend(c.id);
@@ -230,7 +235,7 @@ function renderList() {
 
 /* --- البركة --- */
 function barCard(b, dups) {
-  const d = bDone(b), rem = Math.max(0, b.total - d), over = Math.max(0, d - b.total);
+  const d = bDone(b), rem = r3(Math.max(0, b.total - d)), over = r3(Math.max(0, d - b.total));
   const pct = b.total ? Math.min(100, Math.round(d / b.total * 100)) : 0, dis = rem <= 0 ? 'disabled' : '';
   const log = [...b.batches].sort((x, y) => y.at - x.at);
   return `<article class="card bcard ${rem <= 0 && b.total ? 'full' : ''}">
@@ -243,7 +248,7 @@ function barCard(b, dups) {
       ${[5, 10, 25].map(n => `<button class="btn" data-act="bq" data-id="${b.id}" data-n="${n}" ${dis}>+${n}</button>`).join('')}
       <button class="btn primary full" data-act="bremain" data-id="${b.id}" ${dis}>تسليم الباقي (${f(rem)} كجم)</button>
     </div>
-    <div class="custom"><input type="number" inputmode="decimal" min="0" step="0.5" placeholder="كمية تانية (كجم)" id="bc-${b.id}" enterkeyhint="done"><button class="btn sm" data-act="bcustom" data-id="${b.id}">سجّل</button></div>
+    <div class="custom"><input type="number" inputmode="decimal" min="0" step="any" placeholder="كمية تانية (كجم)" id="bc-${b.id}" enterkeyhint="done"><button class="btn sm" data-act="bcustom" data-id="${b.id}">سجّل</button></div>
     <details data-lid="${b.id}" ${ui.logs.has(b.id) ? 'open' : ''}><summary>سجل الدفعات (${log.length})</summary>
       <ul class="log">${log.length ? log.map(x => `<li><button data-act="bbatch" data-id="${b.id}" data-bid="${x.id}"><span class="t">${fmtDT(x.at)}</span><b>+${f(x.kg)} كجم</b><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="var(--muted)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg></button></li>`).join('') : '<li class="hint">لسه مفيش دفعات اتسجلت</li>'}</ul></details>
   </article>`;
@@ -348,7 +353,7 @@ function barForm(b) {
   <form data-form="bar" autocomplete="off"><input type="hidden" name="id" value="${esc(e.id)}">
     <div class="field"><label>الاسم</label><input type="text" name="name" value="${esc(e.name)}" required ${b ? '' : 'autofocus'}></div>
     <div id="dupbox"></div>
-    <div class="field"><label>الكمية المطلوبة (كجم)</label><input type="number" name="total" inputmode="decimal" min="0.5" step="0.5" value="${e.total}" required></div>
+    <div class="field"><label>الكمية المطلوبة (كجم)</label><input type="number" name="total" inputmode="decimal" min="0.01" step="any" value="${e.total}" required></div>
     <div class="field"><label>ملاحظة (اختياري)</label><input type="text" name="note" value="${esc(e.note)}"></div>
     <div class="actions"><button class="btn primary" type="submit">حفظ</button><button class="btn" type="button" data-act="closesheet">إلغاء</button>
     ${b ? `<button class="btn danger wide" type="button" data-act="delbar" data-id="${b.id}">🗑 حذف البند وكل دفعاته</button>` : ''}</div></form>`);
@@ -365,14 +370,17 @@ function submitBar(form) {
 function batchForm(b, x) {
   openSheet(`<h2>تعديل دفعة — ${esc(b.name)}</h2>
   <form data-form="batch"><input type="hidden" name="id" value="${b.id}"><input type="hidden" name="bid" value="${x.id}">
-    <div class="field"><label>الكمية (كجم)</label><input type="number" name="kg" inputmode="decimal" min="0.1" step="0.5" value="${x.kg}" required autofocus></div>
+    <div class="field"><label>الكمية (كجم)</label><input type="number" name="kg" inputmode="decimal" min="0.01" step="any" value="${x.kg}" required autofocus></div>
     <div class="field"><label>الوقت</label><input type="datetime-local" name="at" value="${toLocalInput(x.at)}" required></div>
     <div class="actions"><button class="btn primary" type="submit">حفظ</button><button class="btn" type="button" data-act="closesheet">إلغاء</button>
     <button class="btn danger wide" type="button" data-act="delbatch" data-id="${b.id}" data-bid="${x.id}">🗑 حذف الدفعة</button></div></form>`);
 }
 
 /* ---------- الإجراءات ---------- */
+const lastTap = {};
+function tooSoon(key, ms) { const n = Date.now(); if (lastTap[key] && n - lastTap[key] < ms) return true; lastTap[key] = n; return false; }
 function toggleItem(id) {
+  if (tooSoon('t' + id, 700)) return; // يمنع الضغطة المزدوجة من إلغاء التسليم
   const it = S.items.find(i => i.id === id); if (!it) return;
   const card = document.querySelector(`.item[data-id="${id}"]`);
   const go = () => mutate(() => { it.done = !it.done; it.doneAt = it.done ? Date.now() : null; },
@@ -384,9 +392,9 @@ function addBatch(id, kg) {
   const b = S.baraka.find(x => x.id === id); if (!b) return;
   if (!(kg > 0)) { toast('اكتب كمية صحيحة'); return; }
   buzz(30);
-  mutate(() => b.batches.push({ id: uid(), kg, at: Date.now() }), `+${f(kg)} كجم — ${b.name}`);
+  kg = r3(kg); mutate(() => b.batches.push({ id: uid(), kg, at: Date.now() }), `+${f(kg)} كجم — ${b.name}`);
 }
-const remOf = b => Math.max(0, b.total - bDone(b));
+const remOf = b => r3(Math.max(0, b.total - bDone(b)));
 
 function whatsappText() {
   const st = stats(), a = st.all, now = new Date();
@@ -472,8 +480,8 @@ document.addEventListener('click', async e => {
       openSheet(`<h2>«${esc(nm)}» ظاهر ${list.length} مرات</h2>${list.map(o => `<button class="occ" data-act="${o.type === 'bar' ? 'bedit' : 'edit'}" data-id="${o.id}"><span class="nm">${esc(o.cat)}<small>${esc(o.qty)}</small></span><span class="st ${o.done ? 'ok' : 'no'}">${o.done ? 'اتسلّم' : 'لسه'}</span></button>`).join('')}<button class="btn" data-act="closesheet">قفل</button>`);
       break;
     }
-    case 'bq': { const b = S.baraka.find(x => x.id === id); if (b) addBatch(id, Math.min(+t.dataset.n, remOf(b))); break; }
-    case 'bremain': { const b = S.baraka.find(x => x.id === id); if (b) addBatch(id, remOf(b)); break; }
+    case 'bq': if (tooSoon('q' + id + t.dataset.n, 300)) break; { const b = S.baraka.find(x => x.id === id); if (b) addBatch(id, Math.min(+t.dataset.n, remOf(b))); break; }
+    case 'bremain': if (tooSoon('r' + id, 300)) break; { const b = S.baraka.find(x => x.id === id); if (b) addBatch(id, remOf(b)); break; }
     case 'bcustom': { const inp = $('#bc-' + id); addBatch(id, parseFloat(inp.value)); break; }
     case 'bedit': { const b = S.baraka.find(x => x.id === id); if (b) barForm(b); break; }
     case 'bbatch': { const b = S.baraka.find(x => x.id === id), x = b?.batches.find(y => y.id === t.dataset.bid); if (x) batchForm(b, x); break; }
@@ -487,6 +495,7 @@ document.addEventListener('click', async e => {
         mutate(() => { S.cats = S.cats.filter(x => x.id !== id); S.items = S.items.filter(i => i.cat !== id); }, `اتحذفت «${c.name}»`); } break; }
     case 'lfilter': ui.lf = id; renderLog(); break;
     case 'logundo': {
+      if (tooSoon('u' + (t.dataset.bid || id), 700)) break;
       if (t.dataset.kind === 'item') { const it = S.items.find(i => i.id === id); if (it && it.done) { buzz(15); mutate(() => { it.done = false; it.doneAt = null; }, `اتلغى تسليم «${it.name}»`); } }
       else { const b = S.baraka.find(x => x.id === id), x = b?.batches.find(y => y.id === t.dataset.bid);
         if (x) { buzz(15); mutate(() => { b.batches = b.batches.filter(y => y.id !== x.id); }, `اتلغت دفعة ${f(x.kg)} كجم — ${b.name}`); } }
@@ -533,6 +542,13 @@ document.addEventListener('submit', e => {
 document.addEventListener('toggle', e => {
   const id = e.target.dataset?.lid; if (!id) return; e.target.open ? ui.logs.add(id) : ui.logs.delete(id);
 }, true);
+
+/* مزامنة لو التطبيق مفتوح في أكتر من تاب: آخر حفظ يتقري بدل ما يتكتب فوقه */
+window.addEventListener('storage', e => {
+  if (e.key !== KEY || !e.newValue) return;
+  try { const s = sanitize(JSON.parse(e.newValue)); if (s) { S = s; if (ui.tab !== 'dist') view.dataset.built = ''; render(); } } catch (err) {}
+});
+try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) {} // يقلل احتمال إن المتصفح يمسح البيانات
 
 /* ---------- PWA ---------- */
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstall = e; if (ui.tab === 'set') renderSet(); });
