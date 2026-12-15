@@ -1,5 +1,5 @@
 /* Service Worker - Offline First (stale-while-revalidate) */
-const CACHE = 'farah-v4'; // غيّر الرقم عند كل تحديث للتطبيق
+const CACHE = 'farah-v5'; // غيّر الرقم عند كل تحديث للتطبيق
 const ASSETS = ['./', './index.html', './style.css', './app.js', './data.js', './manifest.json',
   './icon.svg', './icon-192.png', './icon-512.png', './icon-maskable-512.png'];
 

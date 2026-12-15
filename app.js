@@ -13,6 +13,7 @@ const f = n => NUM.format(Math.round((+n || 0) * 100) / 100);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const norm = s => String(s || '').normalize('NFKD').replace(/[ً-ٰٟـ]/g, '')
   .replace(/[أإآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/\s+/g, ' ').trim().toLowerCase();
+const r3 = n => Math.round(n * 1000) / 1000;
 const pad = n => String(n).padStart(2, '0');
 function fmtTime(t) { const d = new Date(t); const h = d.getHours(); return `${h % 12 || 12}:${pad(d.getMinutes())} ${h < 12 ? 'ص' : 'م'}`; }
 function fmtDT(t) { const d = new Date(t), n = new Date(); return d.toDateString() === n.toDateString() ? fmtTime(t) : `${d.getDate()}/${d.getMonth() + 1} ${fmtTime(t)}`; }
@@ -21,7 +22,8 @@ const buzz = ms => { try { navigator.vibrate && navigator.vibrate(ms); } catch (
 const hue = id => { const i = S.cats.findIndex(c => c.id === id); return ((i < 0 ? 0 : i) * 47 + 150) % 360; };
 
 /* ---------- الحالة والتخزين ---------- */
-function fresh() { const s = clone(window.SEED); s.settings = { wake: false }; return s; }
+const DEFAULT_UNITS = [{ id: 'u1', name: 'وحدة 1', kg: 1 }, { id: 'u2', name: 'وحدة 2', kg: 1.5 }];
+function fresh() { return sanitize(clone(window.SEED)); }
 
 function sanitize(d) {
   if (!d || typeof d !== 'object') return null;
@@ -29,11 +31,21 @@ function sanitize(d) {
   const sid = v => { let s = String(v ?? '').replace(/[^\w-]/g, '').slice(0, 40); if (!s || seen.has(s)) s = uid(); seen.add(s); return s; };
   if (d.data && typeof d.data === 'object' && !d.cats) d = d.data;
   if (!Array.isArray(d.cats) || !Array.isArray(d.items) || !Array.isArray(d.baraka)) return null;
+  // الوحدات: لو البيانات قديمة (1 / 1.5 كجم) بتتحول لـ «وحدة 1» و«وحدة 2» تلقائي
+  const umap = new Map();
+  let units = (Array.isArray(d.units) ? d.units : []).filter(u => u && u.id != null && String(u.name || '').trim() && +u.kg > 0)
+    .map(u => { const id = sid(u.id); umap.set(String(u.id), id); return { id, name: String(u.name).trim(), kg: r3(+u.kg) }; });
+  if (!units.length) { units = clone(DEFAULT_UNITS); units.forEach(u => { seen.add(u.id); umap.set(u.id, u.id); }); }
+  const unitOf = v => {
+    if (umap.has(String(v))) return umap.get(String(v));
+    const kg = +v; if (kg > 0) { let u = units.find(x => x.kg === kg); if (!u) { u = { id: sid('u' + uid()), name: `${f(kg)} كجم`, kg: r3(kg) }; units.push(u); } return u.id; }
+    return units[0].id;
+  };
   const cmap = new Map();
   const cats = d.cats.filter(c => c && c.id != null && String(c.name || '').trim()).map(c => { const id = sid(c.id); cmap.set(String(c.id), id); return { id, name: String(c.name).trim() }; });
   const items = d.items.filter(i => i && String(i.name || '').trim() && cmap.has(String(i.cat))).map(i => ({
     id: sid(i.id), cat: cmap.get(String(i.cat)), name: String(i.name).trim(),
-    count: Math.min(999, Math.max(1, parseInt(i.count) || 1)), unit: +i.unit === 1.5 ? 1.5 : 1,
+    count: Math.min(999, Math.max(1, parseInt(i.count) || 1)), unit: unitOf(i.unit),
     done: !!i.done, doneAt: i.done ? (+i.doneAt || Date.now()) : null, note: String(i.note || '')
   }));
   const baraka = d.baraka.filter(b => b && String(b.name || '').trim()).map(b => ({
@@ -41,7 +53,7 @@ function sanitize(d) {
     batches: (Array.isArray(b.batches) ? b.batches : []).filter(x => x && +x.kg > 0).map(x => ({ id: sid(x.id), kg: +x.kg, at: +x.at || Date.now() }))
   }));
   const st = d.settings && typeof d.settings === 'object' ? d.settings : {};
-  return { cats, items, baraka, settings: { wake: !!st.wake } };
+  return { units, cats, items, baraka, settings: { wake: !!st.wake } };
 }
 
 let S = (() => {
@@ -62,7 +74,10 @@ function mutate(fn, msg) {
 }
 
 /* ---------- الحسابات ---------- */
-const r3 = n => Math.round(n * 1000) / 1000;
+const unitBy = id => S.units.find(u => u.id === id) || S.units[0];
+const ukg = i => unitBy(i.unit).kg;           // وزن الوحدة بالكيلو
+const ikg = i => r3(i.count * ukg(i));         // وزن الاسم كله
+const uname = i => unitBy(i.unit).name;
 const bDone = b => r3(b.batches.reduce((s, x) => s + x.kg, 0));
 const z = () => ({ tk: 0, dk: 0, tp: 0, dp: 0 });
 const add = (a, tk, dk, tp, dp) => { a.tk += tk; a.dk += dk; a.tp += tp; a.dp += dp; };
@@ -71,15 +86,17 @@ const R = a => Math.max(0, a.tk - a.dk);
 const RP = a => Math.max(0, a.tp - a.dp);
 
 function stats() {
-  const st = { all: z(), u15: z(), u1: z(), bar: z(), cats: {} };
+  const st = { all: z(), bar: z(), cats: {}, units: {} };
+  S.units.forEach(u => st.units[u.id] = { ...z(), n: 0 });
   S.cats.forEach(c => st.cats[c.id] = { ...z(), n: 0, nd: 0 });
   for (const it of S.items) {
-    const tk = it.count * it.unit, tp = it.count, dk = it.done ? tk : 0, dp = it.done ? tp : 0;
-    add(st.all, tk, dk, tp, dp); add(it.unit === 1.5 ? st.u15 : st.u1, tk, dk, tp, dp);
+    const tk = ikg(it), tp = it.count, dk = it.done ? tk : 0, dp = it.done ? tp : 0;
+    add(st.all, tk, dk, tp, dp);
+    const u = st.units[unitBy(it.unit).id]; add(u, tk, dk, tp, dp); u.n++;
     const c = st.cats[it.cat]; if (c) { add(c, tk, dk, tp, dp); c.n++; if (it.done) c.nd++; }
   }
-  for (const b of S.baraka) { const d = bDone(b); add(st.all, b.total, d, b.total, d); add(st.bar, b.total, d, b.total, d); }
-  st.u1all = z(); add(st.u1all, st.u1.tk, st.u1.dk, st.u1.tp, st.u1.dp); add(st.u1all, st.bar.tk, st.bar.dk, st.bar.tp, st.bar.dp);
+  for (const b of S.baraka) { const d = bDone(b); add(st.all, b.total, d, 0, 0); add(st.bar, b.total, d, b.total, d); }
+  for (const k of ['tk', 'dk']) { st.all[k] = r3(st.all[k]); st.bar[k] = r3(st.bar[k]); }
   return st;
 }
 
@@ -87,7 +104,7 @@ function stats() {
 function dupIndex() {
   const m = new Map();
   const push = (k, o) => { if (!k) return; if (!m.has(k)) m.set(k, []); m.get(k).push(o); };
-  S.items.forEach(i => push(norm(i.name), { type: 'item', id: i.id, cat: S.cats.find(c => c.id === i.cat)?.name || '', qty: `${i.count} × ${i.unit} كجم`, done: i.done }));
+  S.items.forEach(i => push(norm(i.name), { type: 'item', id: i.id, cat: S.cats.find(c => c.id === i.cat)?.name || '', qty: `${i.count} × ${uname(i)} (${f(ikg(i))} كجم)`, done: i.done }));
   S.baraka.forEach(b => push(norm(b.name), { type: 'bar', id: b.id, cat: 'البركة', qty: `${f(b.total)} كجم`, done: bDone(b) >= b.total && b.total > 0 }));
   return m;
 }
@@ -139,11 +156,12 @@ function render() {
 function put(html) { view.innerHTML = html; view.dataset.built = ui.tab; }
 
 /* --- لوحة المتابعة --- */
-function group(title, a, extra = '') {
+function group(title, a, extra = '', kgOnly = false) {
+  const sm = n => kgOnly ? 'كجم' : `${f(n)} حصة`;
   return `<section class="card grp"><h3>${title}<em>${P(a)}%</em></h3>
-    <div class="cols"><div><span>الإجمالي</span><b>${f(a.tk)}</b><small>${f(a.tp)} حصة</small></div>
-    <div class="d"><span>تم</span><b>${f(a.dk)}</b><small>${f(a.dp)} حصة</small></div>
-    <div class="r"><span>المتبقي</span><b>${f(R(a))}</b><small>${f(RP(a))} حصة</small></div></div>
+    <div class="cols"><div><span>الإجمالي</span><b>${f(kgOnly ? a.tk : a.tp)}</b><small>${kgOnly ? 'كجم' : f(a.tk) + ' كجم'}</small></div>
+    <div class="d"><span>تم</span><b>${f(kgOnly ? a.dk : a.dp)}</b><small>${kgOnly ? 'كجم' : f(a.dk) + ' كجم'}</small></div>
+    <div class="r"><span>المتبقي</span><b>${f(kgOnly ? R(a) : RP(a))}</b><small>${kgOnly ? 'كجم' : f(R(a)) + ' كجم'}</small></div></div>
     <div class="bar"><i style="width:${P(a)}%"></i></div>${extra}</section>`;
 }
 function renderDash() {
@@ -159,14 +177,12 @@ function renderDash() {
   put(`
   <section class="card hero">
     <div class="ring"><svg viewBox="0 0 120 120"><circle class="bg" cx="60" cy="60" r="48"/><circle class="fg" cx="60" cy="60" r="48" pathLength="100" stroke-dasharray="${pct} 100"/></svg><b>${pct}%</b></div>
-    <div><div class="lbl">الإجمالي الكلي</div><div class="big">${f(a.tk)} <small>كجم</small></div><div class="sub">${f(a.tp)} حصة · ${nDone}/${nTot} اسم اتسلّم</div></div>
+    <div><div class="lbl">الإجمالي الكلي</div><div class="big">${f(a.tk)} <small>كجم</small></div><div class="sub">${f(a.tp)} حصة + ${f(b.tk)} كجم بركة · ${nDone}/${nTot} اسم اتسلّم</div></div>
     <div class="trio"><div class="stat"><span>✅ اتسلّم</span><b>${f(a.dk)} كجم</b><small>${f(a.dp)} حصة</small></div>
     <div class="stat"><span>⏳ المتبقي</span><b>${f(R(a))} كجم</b><small>${f(RP(a))} حصة</small></div></div>
   </section>
-  ${group('فئة 1.5 كجم', st.u15)}
-  ${group('فئة 1 كجم (شاملة البركة)', st.u1all, `<div class="sub-rows">
-    <div class="sub-row"><span>حصص أفراد (1 كجم)</span><b>تم ${f(st.u1.dk)} / ${f(st.u1.tk)} · باقي ${f(R(st.u1))}</b></div>
-    <div class="sub-row"><span>البركة (كميات كبيرة)</span><b>تم ${f(b.dk)} / ${f(b.tk)} · باقي ${f(R(b))}</b></div></div>`)}
+  ${S.units.map(u => st.units[u.id].n ? group(`${esc(u.name)} <small class="uw">(${f(u.kg)} كجم)</small>`, st.units[u.id]) : '').join('')}
+  ${group('البركة (كميات كبيرة)', b, '', true)}
   <div class="stack" style="margin-top:4px">
     <button class="btn primary" data-act="copywa">📋 نسخ ملخص واتساب</button>
     <button class="btn" data-act="copynames">📝 نسخ أسماء المتبقيين</button>
@@ -204,7 +220,7 @@ function renderList() {
   const catName = id => S.cats.find(c => c.id === id)?.name || '';
   const dups = dupIndex();
   const scope = scopeItems();
-  const sc = scope.reduce((a, i) => { a.tp += i.count; a.tk += i.count * i.unit; if (!i.done) { a.rp += i.count; a.rk += i.count * i.unit; } return a; }, { tp: 0, tk: 0, rp: 0, rk: 0 });
+  const sc = scope.reduce((a, i) => { a.tp += i.count; a.tk += ikg(i); if (!i.done) { a.rp += i.count; a.rk += ikg(i); } return a; }, { tp: 0, tk: 0, rp: 0, rk: 0 });
   $('#strip').innerHTML = `<span>باقي ${f(sc.rp)} حصة (${f(sc.rk)} كجم)</span><span>من ${f(sc.tp)} حصة</span>`;
   const list = scope.filter(i => {
     if (ui.status === 'pending' && i.done) return false;
@@ -228,7 +244,7 @@ function renderList() {
         <div class="meta"><span class="tag" style="--h:${hue(i.cat)}">${esc(catName(i.cat))}</span>${i.done && i.doneAt ? `<span>✓ ${fmtTime(i.doneAt)}</span>` : ''}</div>
         ${i.note ? `<div class="note">${esc(i.note)}</div>` : ''}
       </div>
-      <div class="qty"><b>${i.count}</b><small>× ${i.unit} كجم = ${f(i.count * i.unit)}</small></div>
+      <div class="qty"><b>${i.count}</b><small>${esc(uname(i))} · ${f(ikg(i))} كجم</small></div>
     </article>`;
   }).join('');
 }
@@ -265,7 +281,7 @@ function renderBar() {
 function logEntries() {
   const cn = id => S.cats.find(c => c.id === id)?.name || '';
   const L = [];
-  S.items.forEach(i => { if (i.done) L.push({ k: 'item', id: i.id, at: i.doneAt || 0, name: i.name, where: cn(i.cat), h: hue(i.cat), amt: `${i.count} حصة · ${f(i.count * i.unit)} كجم` }); });
+  S.items.forEach(i => { if (i.done) L.push({ k: 'item', id: i.id, at: i.doneAt || 0, name: i.name, where: cn(i.cat), h: hue(i.cat), amt: `${i.count} × ${esc(uname(i))} · ${f(ikg(i))} كجم` }); });
   S.baraka.forEach(b => b.batches.forEach(x => L.push({ k: 'bar', id: b.id, bid: x.id, at: x.at, name: b.name, where: 'البركة', h: 45, amt: `+${f(x.kg)} كجم` })));
   return L.sort((a, b) => b.at - a.at);
 }
@@ -296,6 +312,13 @@ function renderSet() {
       <button class="icon" data-act="delcat" data-id="${c.id}" aria-label="حذف" style="color:var(--danger)"><svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg></button></div>`).join('') || '<p class="hint">مفيش فئات - ضيف فئة</p>'}</div>
     <form class="inline-form" data-form="newcat"><input name="name" type="text" placeholder="اسم فئة جديدة" autocomplete="off" required><button class="btn primary sm" type="submit">إضافة</button></form>
   </section>
+  <section class="card"><h3>الوحدات</h3>
+    <div>${S.units.map(u => `<div class="list-row"><span class="nm">${esc(u.name)}</span><small>${f(u.kg)} كجم · ${st.units[u.id].n} اسم</small>
+      <button class="icon" data-act="editunit" data-id="${u.id}" aria-label="تعديل"><svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg></button>
+      <button class="icon" data-act="delunit" data-id="${u.id}" aria-label="حذف" style="color:var(--danger)"><svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg></button></div>`).join('')}</div>
+    <form class="inline-form" data-form="newunit"><input name="name" type="text" placeholder="اسم الوحدة" autocomplete="off" required><input name="kg" type="number" inputmode="decimal" min="0.001" step="any" placeholder="كجم" required style="max-width:90px"><button class="btn primary sm" type="submit">إضافة</button></form>
+    <p class="hint">وزن الوحدة بيتحسب بيه وزن كل الأسماء اللي عليها. لو غيّرته، الحسابات كلها بتتعدّل.</p>
+  </section>
   <section class="card"><h3 style="margin-bottom:10px">نسخة احتياطية</h3>
     <div class="two"><button class="btn" data-act="export">⬇ تصدير JSON</button><button class="btn" data-act="import">⬆ استيراد</button></div>
     <p class="hint">البيانات بتتحفظ تلقائي على الجهاز. خد نسخة احتياطية قبل ما تمسح بيانات المتصفح.</p>
@@ -312,14 +335,14 @@ function renderSet() {
 /* ---------- النماذج ---------- */
 function itemForm(it, preCat, preName) {
   if (!S.cats.length) { toast('ضيف فئة الأول من الإعدادات'); setTab('set'); return; }
-  const e = it || { id: '', name: preName || '', cat: preCat, count: 1, unit: 1, done: false, note: '' };
+  const e = it || { id: '', name: preName || '', cat: preCat, count: 1, unit: S.units[0].id, done: false, note: '' };
   openSheet(`<h2>${it ? 'تعديل' : 'إضافة اسم'}</h2>
   <form data-form="item" autocomplete="off"><input type="hidden" name="id" value="${esc(e.id)}">
     <div class="field"><label>الاسم</label><input type="text" name="name" value="${esc(e.name)}" required ${it ? '' : 'autofocus'}></div>
     <div id="dupbox"></div>
     <div class="field"><label>الفئة</label><select name="cat">${S.cats.map(c => `<option value="${c.id}" ${c.id === e.cat ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>
     <div class="field"><label>العدد</label><div class="stepper"><button type="button" data-act="step" data-d="-1" aria-label="أقل">−</button><input type="number" name="count" inputmode="numeric" min="1" max="999" step="1" value="${e.count}"><button type="button" data-act="step" data-d="1" aria-label="أكتر">+</button></div></div>
-    <div class="field"><span class="l">وزن الحصة</span><div class="unit"><label><input type="radio" name="unit" value="1" ${e.unit === 1 ? 'checked' : ''}><span>1 كجم</span></label><label><input type="radio" name="unit" value="1.5" ${e.unit === 1.5 ? 'checked' : ''}><span>1.5 كجم</span></label></div></div>
+    <div class="field"><span class="l">الوحدة</span><div class="unit">${S.units.map(u => `<label><input type="radio" name="unit" value="${u.id}" ${u.id === unitBy(e.unit).id ? 'checked' : ''}><span>${esc(u.name)}<small>${f(u.kg)} كجم</small></span></label>`).join('')}</div></div>
     <div class="calc"><span>الوزن الكلي</span><b id="calc">0 كجم</b></div>
     <div class="field"><label>ملاحظة (اختياري)</label><input type="text" name="note" value="${esc(e.note)}"></div>
     <label class="chkrow"><input type="checkbox" name="done" ${e.done ? 'checked' : ''}> اتسلّم</label>
@@ -330,8 +353,8 @@ function itemForm(it, preCat, preName) {
 }
 function updateItemForm(form) {
   if (!form) return;
-  const c = Math.max(0, parseInt(form.count.value) || 0), u = parseFloat(form.unit.value);
-  $('#calc').textContent = `${f(c * u)} كجم`;
+  const c = Math.max(0, parseInt(form.count.value) || 0), u = unitBy(form.querySelector('[name=unit]:checked')?.value).kg;
+  $('#calc').textContent = `${f(r3(c * u))} كجم`;
   const id = form.id.value, k = norm(form.name.value), box = $('#dupbox');
   const hits = k ? (dupIndex().get(k) || []).filter(x => x.id !== id) : [];
   box.innerHTML = hits.length ? `<div class="dupwarn">⚠ الاسم ده موجود قبل كده (مش هيمنع الحفظ):<ul>${hits.map(h => `<li>${esc(h.cat)} — ${esc(h.qty)}${h.done ? ' (اتسلّم)' : ''}</li>`).join('')}</ul></div>` : '';
@@ -339,7 +362,7 @@ function updateItemForm(form) {
 function submitItem(form) {
   const fd = new FormData(form), id = fd.get('id'), name = String(fd.get('name') || '').trim();
   if (!name) { form.name.focus(); return; }
-  const rec = { name, cat: fd.get('cat'), count: Math.min(999, Math.max(1, parseInt(fd.get('count')) || 1)), unit: fd.get('unit') === '1.5' ? 1.5 : 1, note: String(fd.get('note') || '').trim(), done: fd.get('done') === 'on' };
+  const rec = { name, cat: fd.get('cat'), count: Math.min(999, Math.max(1, parseInt(fd.get('count')) || 1)), unit: unitBy(fd.get('unit')).id, note: String(fd.get('note') || '').trim(), done: fd.get('done') === 'on' };
   closeSheet();
   mutate(() => {
     if (id) { const it = S.items.find(i => i.id === id); if (!it) return; const was = it.done; Object.assign(it, rec); it.doneAt = rec.done ? (was ? it.doneAt : Date.now()) : null; }
@@ -399,11 +422,9 @@ const remOf = b => r3(Math.max(0, b.total - bDone(b)));
 function whatsappText() {
   const st = stats(), a = st.all, now = new Date();
   const L = [`🥩 *ملخص توزيع الفرح*`, `🕒 ${now.getDate()}/${now.getMonth() + 1} - ${fmtTime(now)}`, ``,
-    `*الإجمالي:* ${f(a.tk)} كجم (${f(a.tp)} حصة)`, `✅ اتسلّم: ${f(a.dk)} كجم (${f(a.dp)} حصة) — ${P(a)}%`, `⏳ المتبقي: ${f(R(a))} كجم (${f(RP(a))} حصة)`, ``,
-    `*فئة 1.5 كجم:* اتسلّم ${f(st.u15.dp)}/${f(st.u15.tp)} حصة — باقي ${f(RP(st.u15))} حصة (${f(R(st.u15))} كجم)`,
-    `*فئة 1 كجم:* اتسلّم ${f(st.u1all.dk)}/${f(st.u1all.tk)} كجم — باقي ${f(R(st.u1all))} كجم`,
-    `   • حصص أفراد: اتسلّم ${f(st.u1.dp)}/${f(st.u1.tp)} — باقي ${f(RP(st.u1))}`,
-    `   • البركة: اتسلّم ${f(st.bar.dk)}/${f(st.bar.tk)} كجم — باقي ${f(R(st.bar))} كجم`, ``, `*حسب الفئة:*`];
+    `*الإجمالي:* ${f(a.tk)} كجم (${f(a.tp)} حصة + ${f(st.bar.tk)} كجم بركة)`, `✅ اتسلّم: ${f(a.dk)} كجم — ${P(a)}%`, `⏳ المتبقي: ${f(R(a))} كجم`, ``, `*حسب الوحدة:*`];
+  S.units.forEach(u => { const x = st.units[u.id]; if (x.n) L.push(`• ${u.name} (${f(u.kg)} كجم): اتسلّم ${f(x.dp)}/${f(x.tp)} — باقي ${f(RP(x))} (${f(R(x))} كجم)`); });
+  L.push(`• البركة: اتسلّم ${f(st.bar.dk)}/${f(st.bar.tk)} كجم — باقي ${f(R(st.bar))} كجم`, ``, `*حسب الفئة:*`);
   S.cats.forEach(c => { const x = st.cats[c.id]; L.push(`• ${c.name}: ${x.nd}/${x.n} اسم — باقي ${f(RP(x))} حصة (${f(R(x))} كجم) — ${P(x)}%`); });
   S.baraka.forEach(b => L.push(`• البركة - ${b.name}: اتسلّم ${f(bDone(b))}/${f(b.total)} كجم — باقي ${f(remOf(b))} كجم`));
   return L.join('\n');
@@ -412,7 +433,7 @@ function pendingText() {
   const L = ['⏳ *المتبقي للتوزيع*', ''];
   S.cats.forEach(c => {
     const p = S.items.filter(i => i.cat === c.id && !i.done);
-    if (p.length) { L.push(`*${c.name}* (${p.length}):`); p.forEach(i => L.push(`• ${i.name} — ${i.count} × ${i.unit} كجم`)); L.push(''); }
+    if (p.length) { L.push(`*${c.name}* (${p.length}):`); p.forEach(i => L.push(`• ${i.name} — ${i.count} × ${uname(i)} (${f(ikg(i))} كجم)`)); L.push(''); }
   });
   const pb = S.baraka.filter(b => remOf(b) > 0);
   if (pb.length) { L.push('*البركة:*'); pb.forEach(b => L.push(`• ${b.name} — باقي ${f(remOf(b))} كجم`)); }
@@ -501,6 +522,18 @@ document.addEventListener('click', async e => {
         if (x) { buzz(15); mutate(() => { b.batches = b.batches.filter(y => y.id !== x.id); }, `اتلغت دفعة ${f(x.kg)} كجم — ${b.name}`); } }
       break;
     }
+    case 'editunit': { const u = S.units.find(x => x.id === id); if (!u) break; const n = S.items.filter(i => i.unit === id).length;
+      openSheet(`<h2>تعديل الوحدة</h2><form data-form="editunit" autocomplete="off"><input type="hidden" name="id" value="${u.id}">
+        <div class="field"><label>الاسم</label><input type="text" name="name" value="${esc(u.name)}" required></div>
+        <div class="field"><label>الوزن (كجم)</label><input type="number" name="kg" inputmode="decimal" min="0.001" step="any" value="${u.kg}" required></div>
+        ${n ? `<div class="dupwarn">تغيير الوزن هيعدّل حساب ${n} اسم على الوحدة دي (حتى اللي اتسلّموا).</div>` : ''}
+        <div class="actions"><button class="btn primary" type="submit">حفظ</button><button class="btn" type="button" data-act="closesheet">إلغاء</button></div></form>`); break; }
+    case 'delunit': { const u = S.units.find(x => x.id === id); if (!u) break;
+      if (S.units.length < 2) { toast('لازم تفضل وحدة واحدة على الأقل'); break; }
+      const n = S.items.filter(i => i.unit === id).length, others = S.units.filter(x => x.id !== id);
+      openSheet(`<h2>حذف «${esc(u.name)}»؟</h2><form data-form="delunit"><input type="hidden" name="id" value="${u.id}">
+        ${n ? `<div class="field"><label>فيه ${n} اسم على الوحدة دي، انقلهم لـ:</label><select name="to">${others.map(o => `<option value="${o.id}">${esc(o.name)} (${f(o.kg)} كجم)</option>`).join('')}</select></div>` : '<p class="hint" style="margin:-6px 0 16px">مفيش أسماء على الوحدة دي.</p>'}
+        <div class="actions"><button class="btn danger" type="submit">حذف</button><button class="btn" type="button" data-act="closesheet">إلغاء</button></div></form>`); break; }
     case 'export': exportData(); break;
     case 'import': $('#file').click(); break;
     case 'reset':
@@ -531,6 +564,16 @@ document.addEventListener('submit', e => {
     const kg = parseFloat(fd.get('kg')), at = new Date(fd.get('at')).getTime(), b = S.baraka.find(x => x.id === fd.get('id')), x = b?.batches.find(y => y.id === fd.get('bid'));
     if (!x || !(kg > 0) || isNaN(at)) { toast('البيانات مش صحيحة'); return; }
     closeSheet(); mutate(() => { x.kg = kg; x.at = at; }, 'اتعدّلت الدفعة');
+  } else if (k === 'newunit' || k === 'editunit') {
+    const name = String(fd.get('name') || '').trim(), kg = r3(parseFloat(fd.get('kg')));
+    if (!name || !(kg > 0)) { toast('اكتب اسم الوحدة ووزن أكبر من صفر'); return; }
+    if (k === 'newunit') mutate(() => S.units.push({ id: 'u' + uid(), name, kg }), `اتضافت وحدة «${name}»`);
+    else { const u = S.units.find(x => x.id === fd.get('id')); if (!u) return; closeSheet(); mutate(() => { u.name = name; u.kg = kg; }, 'اتعدّلت الوحدة'); }
+  } else if (k === 'delunit') {
+    const id = fd.get('id'), u = S.units.find(x => x.id === id), to = fd.get('to');
+    if (!u || S.units.length < 2) return;
+    const target = S.units.find(x => x.id === to && x.id !== id) || S.units.find(x => x.id !== id);
+    closeSheet(); mutate(() => { S.items.forEach(i => { if (i.unit === id) i.unit = target.id; }); S.units = S.units.filter(x => x.id !== id); }, `اتحذفت «${u.name}»`);
   } else if (k === 'newcat') {
     const name = String(fd.get('name') || '').trim(); if (!name) return;
     mutate(() => S.cats.push({ id: 'c' + uid(), name }), `اتضافت فئة «${name}»`);
